@@ -40,10 +40,13 @@ from peewee import *
 from peewee import is_model
 from peewee import sort_models
 from playhouse.fields import EnumFieldMixin
+from playhouse.migrate import MigrationError
+from playhouse.migrate import MigrationSafetyError
 from playhouse.migrate import SchemaMigrator
 from playhouse.migrate import make_index_name
 
-__all__ = ['Migration', 'MigrationError', 'Runner', 'run', 'template']
+__all__ = ['Migration', 'MigrationError', 'MigrationSafetyError', 'Runner',
+           'run', 'template']
 
 logger = logging.getLogger('peewee.migrations')
 
@@ -62,7 +65,6 @@ def up(migrator, db):
 #     pass
 '''
 
-class MigrationError(Exception): pass
 
 def _index(name):
     match = re.match(r'\d+', name)

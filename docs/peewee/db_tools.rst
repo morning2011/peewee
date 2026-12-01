@@ -282,6 +282,17 @@ Supported schema-altering operations:
    foreign-keys pragma, so table rebuilds (required for some operations)
    do not destroy rows via ``ON DELETE CASCADE``.
 
+   SQLite table rebuilds enforce the same data-safety contract even when
+   invoked directly: if ``foreign_keys`` is enabled and no transaction is
+   open, the rebuild disables the pragma for its duration and restores it
+   afterwards; if a transaction is already open (so the pragma cannot be
+   toggled), the rebuild raises :class:`~playhouse.migrate.MigrationSafetyError`
+   *before* executing any schema change. The migration Runner wraps every
+   script in ``migration_context()`` and preserves per-script atomicity,
+   while a transaction opened by the caller (for example
+   ``with db.atomic(): runner.up()``) remains the caller's to commit or
+   roll back.
+
 Operations
 ^^^^^^^^^^
 
@@ -494,6 +505,14 @@ Migration API
       transactional DDL (and ``atomic`` is true), and on sqlite the
       ``foreign_keys`` pragma is additionally disabled for the duration,
       as table-rewrites would otherwise fire ``ON DELETE CASCADE``.
+
+      On SQLite, the context disables the ``foreign_keys`` pragma for the
+      wrapped block so table rebuilds cannot fire ``ON DELETE CASCADE``.
+      If a transaction is already open when a rebuild runs the pragma
+      cannot be toggled, and the rebuild itself raises
+      :class:`~playhouse.migrate.MigrationSafetyError` before executing
+      any schema change. The context never commits or rolls back a
+      transaction it did not open.
 
    .. method:: add_column(table, column_name, field, allow_not_null=False)
 

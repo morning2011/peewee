@@ -11,6 +11,7 @@ from functools import partial
 from peewee import *
 from peewee import _truncate_constraint_name
 from playhouse.migrate import *
+from playhouse.migrate import MigrationSafetyError
 from playhouse.migrations import MigrationError
 from playhouse.migrations import Runner
 from playhouse.migrations import main as migrations_cli
@@ -1778,6 +1779,216 @@ class TestMigrationRunner(ModelTestCase):
         self.assertIn('notes', self.columns())
         self.assertEqual(runner.down(), ['0001_notes'])
         self.assertNotIn('notes', self.columns())
+
+
+class TestSqliteRebuildSafety(BaseTestCase):
+    """Table rebuilds must not destroy rows in referencing tables.
+
+    A SQLite rebuild swaps the table through ``DROP TABLE`` + ``RENAME``.
+    With ``foreign_keys`` enforcement enabled the ``DROP`` performs an
+    implicit DELETE that fires ``ON DELETE`` actions in referencing
+    tables. The ``foreign_keys`` pragma can only be toggled outside a
+    transaction, so the rebuild must either run with enforcement disabled
+    or refuse before any schema change when an outer transaction makes
+    that impossible. The caller keeps ownership of the transaction.
+    """
+    def setUp(self):
+        super(TestSqliteRebuildSafety, self).setUp()
+        self.dir = tempfile.mkdtemp()
+        self.migdir = os.path.join(self.dir, 'migrations')
+        os.makedirs(self.migdir)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        super(TestSqliteRebuildSafety, self).tearDown()
+
+    def make_db(self, foreign_keys=1):
+        db = get_in_memory_db(pragmas={'foreign_keys': foreign_keys})
+        db.connect()
+        db.execute_sql(
+            'CREATE TABLE parent (id INTEGER NOT NULL PRIMARY KEY, '
+            'name TEXT, extra INTEGER DEFAULT 0)')
+        db.execute_sql(
+            'CREATE TABLE child (id INTEGER NOT NULL PRIMARY KEY, '
+            'parent_id INTEGER NOT NULL REFERENCES parent (id) '
+            'ON DELETE CASCADE)')
+        db.execute_sql("INSERT INTO parent (name) VALUES ('p1')")
+        db.execute_sql('INSERT INTO child (parent_id) VALUES (1)')
+        return db
+
+    @staticmethod
+    def count(db, table):
+        return db.execute_sql(
+            'SELECT COUNT(*) FROM %s' % table).fetchone()[0]
+
+    @staticmethod
+    def columns(db, table):
+        return [c.name for c in db.get_columns(table)]
+
+    def write_drop_extra(self, filename='0001_drop_extra.py',
+                         use_migrate=False):
+        if use_migrate:
+            body = ("    migrator.migrate("
+                    "migrator.drop_column('parent', 'extra', "
+                    "legacy=True))\n")
+        else:
+            body = ("    migrator.drop_column('parent', 'extra', "
+                    "legacy=True).run()\n")
+        with open(os.path.join(self.migdir, filename), 'w') as fh:
+            fh.write('def up(migrator, db):\n' + body)
+
+    @requires_sqlite
+    def test_safety_error_is_migration_and_value_error(self):
+        self.assertTrue(issubclass(MigrationSafetyError, MigrationError))
+        self.assertTrue(issubclass(MigrationSafetyError, ValueError))
+
+    @requires_sqlite
+    def test_direct_rebuild_in_transaction_refused_before_damage(self):
+        db = self.make_db(foreign_keys=1)
+        migrator = SqliteMigrator(db)
+        try:
+            with self.assertRaises(MigrationSafetyError):
+                with db.atomic():
+                    # A write made by the caller inside the same block is
+                    # rolled back by the caller's atomic context once the
+                    # refusal propagates -- the migrator never commits or
+                    # rolls back the caller's transaction itself.
+                    db.execute_sql("INSERT INTO parent (name) VALUES ('p2')")
+                    migrate(migrator.drop_column('parent', 'extra',
+                                                legacy=True))
+
+            self.assertFalse(db.in_transaction())
+            self.assertEqual(self.count(db, 'parent'), 1)
+            self.assertEqual(self.count(db, 'child'), 1)
+            # Nothing from the rebuild ran: column and temp table intact.
+            self.assertIn('extra', self.columns(db, 'parent'))
+            self.assertNotIn('parent__tmp__', db.get_tables())
+            # Pragma/connection state is unchanged and the connection works.
+            self.assertEqual(db.pragma('foreign_keys'), 1)
+            db.execute_sql("INSERT INTO parent (name) VALUES ('p3')")
+            self.assertEqual(self.count(db, 'parent'), 2)
+        finally:
+            db.close()
+
+    @requires_sqlite
+    def test_direct_rebuild_fk_on_without_transaction_preserves(self):
+        # No surrounding transaction: the rebuild can disable the pragma
+        # itself and must restore it afterwards, keeping child rows and
+        # the foreign-key constraint (including its ON DELETE action).
+        db = self.make_db(foreign_keys=1)
+        try:
+            migrate(SqliteMigrator(db).drop_column('parent', 'extra',
+                                                   legacy=True))
+            self.assertEqual(self.count(db, 'parent'), 1)
+            self.assertEqual(self.count(db, 'child'), 1)
+            self.assertNotIn('extra', self.columns(db, 'parent'))
+            self.assertEqual(db.pragma('foreign_keys'), 1)
+
+            with self.assertRaises(IntegrityError):
+                db.execute_sql('INSERT INTO child (parent_id) VALUES (999)')
+
+            db.execute_sql('DELETE FROM parent WHERE id = 1')
+            self.assertEqual(self.count(db, 'child'), 0)
+        finally:
+            db.close()
+
+    @requires_sqlite
+    def test_direct_rebuild_in_transaction_fk_off_preserves(self):
+        # With enforcement off the rebuild is safe inside the caller's
+        # transaction and must still preserve data and constraints.
+        db = self.make_db(foreign_keys=0)
+        try:
+            with db.atomic():
+                migrate(SqliteMigrator(db).drop_column('parent', 'extra',
+                                                       legacy=True))
+            self.assertFalse(db.in_transaction())
+            self.assertEqual(self.count(db, 'parent'), 1)
+            self.assertEqual(self.count(db, 'child'), 1)
+            self.assertNotIn('extra', self.columns(db, 'parent'))
+
+            db.pragma('foreign_keys', 1)
+            with self.assertRaises(IntegrityError):
+                db.execute_sql('INSERT INTO child (parent_id) VALUES (42)')
+        finally:
+            db.close()
+
+    @requires_sqlite
+    def test_runner_rebuild_inside_outer_transaction_refused(self):
+        self.write_drop_extra()
+        db = self.make_db(foreign_keys=1)
+        runner = Runner(db, self.migdir)
+        try:
+            with self.assertRaises(MigrationSafetyError):
+                with db.atomic():
+                    runner.up()
+
+            # The caller-owned transaction was rolled back.
+            self.assertFalse(db.in_transaction())
+            self.assertEqual(self.count(db, 'parent'), 1)
+            self.assertEqual(self.count(db, 'child'), 1)
+            # The rebuild never ran and the script was not recorded.
+            self.assertIn('extra', self.columns(db, 'parent'))
+            self.assertEqual(
+                [m.name for m in runner.status() if m.applied], [])
+            self.assertEqual(db.pragma('foreign_keys'), 1)
+            # The original caller still owns the connection state.
+            db.execute_sql("INSERT INTO parent (name) VALUES ('p2')")
+            self.assertEqual(self.count(db, 'parent'), 2)
+        finally:
+            db.close()
+
+    @requires_sqlite
+    def test_runner_rebuild_normal_path_preserves_constraints(self):
+        self.write_drop_extra(use_migrate=True)
+        db = self.make_db(foreign_keys=1)
+        runner = Runner(db, self.migdir)
+        try:
+            self.assertEqual(runner.up(), ['0001_drop_extra'])
+            self.assertEqual(self.count(db, 'parent'), 1)
+            self.assertEqual(self.count(db, 'child'), 1)
+            self.assertNotIn('extra', self.columns(db, 'parent'))
+            self.assertEqual(db.pragma('foreign_keys'), 1)
+            self.assertEqual(
+                [m.name for m in runner.status() if m.applied],
+                ['0001_drop_extra'])
+            # Constraints survive the rebuild and stay enforced.
+            with self.assertRaises(IntegrityError):
+                db.execute_sql('INSERT INTO child (parent_id) VALUES (7)')
+            db.execute_sql('DELETE FROM parent WHERE id = 1')
+            self.assertEqual(self.count(db, 'child'), 0)
+        finally:
+            db.close()
+
+    @requires_sqlite
+    def test_runner_safety_refusal_keeps_per_script_atomicity(self):
+        # A script that performs a safe first step and then hits the
+        # safety refusal (the caller owns an outer transaction, so the
+        # Runner cannot disable the pragma) must leave no partial script
+        # changes and write no history row.
+        with open(os.path.join(self.migdir, '0001_two_steps.py'), 'w') as fh:
+            fh.write(
+                "from peewee import *\n"
+                "def up(migrator, db):\n"
+                "    db.execute_sql('ALTER TABLE parent ADD COLUMN note "
+                "TEXT')\n"
+                "    migrator.drop_column('parent', 'extra', "
+                "legacy=True).run()\n")
+        db = self.make_db(foreign_keys=1)
+        runner = Runner(db, self.migdir)
+        try:
+            with self.assertRaises(MigrationSafetyError):
+                with db.atomic():
+                    runner.up()
+            # The Runner's script savepoint and the caller's outer
+            # transaction both rolled the partial script back.
+            self.assertNotIn('note', self.columns(db, 'parent'))
+            self.assertIn('extra', self.columns(db, 'parent'))
+            self.assertEqual(self.count(db, 'child'), 1)
+            self.assertEqual(
+                [m.name for m in runner.status() if m.applied], [])
+            self.assertFalse(db.in_transaction())
+        finally:
+            db.close()
 
 
 def run_cli(*args):

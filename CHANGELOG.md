@@ -7,6 +7,16 @@ https://github.com/coleifer/peewee/releases
 
 ## master
 
+* SQLite table-rebuild migrations are now data-safe when run inside an
+  existing transaction with `foreign_keys` enabled. The rebuild guard
+  disables the pragma for the rebuild when no transaction is open
+  (restoring it afterwards) and raises
+  `playhouse.migrate.MigrationSafetyError` before any schema change when
+  the pragma cannot be toggled because a transaction is already active;
+  the caller keeps control of the transaction and connection state.
+  Both direct `migrate()` calls and the `playhouse.migrations` Runner
+  enforce the contract, and the Runner's per-script atomicity is
+  unchanged.
 * Implementations for [pgvector](https://docs.peewee-orm.com/en/latest/peewee/postgres.html#pgvector)
   and [sqlite-vec](https://docs.peewee-orm.com/en/latest/peewee/sqlite.html#sqlite-vec)
   extensions.
