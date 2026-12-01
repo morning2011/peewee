@@ -538,6 +538,236 @@ class TestAfterCommit(BaseTransactionTestCase):
         self.assertEqual(self.accum, [])
 
 
+class TestAfterCommitContract(BaseTransactionTestCase):
+    """
+    Pin the commit contract that business notifications registered via
+    after_commit() rely on:
+
+    * a notification fires only for work that was actually committed,
+    * a rollback never leaves behind a success notification,
+    * the number of executions and their order identify the transaction
+      each notification belongs to,
+    * nested transactions and caller-driven commit/rollback share these
+      rules, and work scheduled by a callback itself has a well-defined
+      owner.
+    """
+    def setUp(self):
+        super(TestAfterCommitContract, self).setUp()
+        self.accum = []
+
+    def hook(self, val):
+        return lambda: self.accum.append(val)
+
+    def test_notification_matches_committed_data(self):
+        # Committed transaction: data and notification both visible.
+        with db.atomic():
+            self._save(1)
+            db.after_commit(self.hook(1))
+        self.assertRegister([1])
+        self.assertEqual(self.accum, [1])
+
+        # Rolled-back transaction: neither data nor notification survives.
+        with db.atomic() as txn:
+            self._save(2)
+            db.after_commit(self.hook(2))
+            txn.rollback()
+        self.assertRegister([1])
+        self.assertEqual(self.accum, [1])
+
+        # Caller-driven partial progress: the explicitly committed portion
+        # notifies, the rolled-back remainder does not.
+        with db.atomic() as txn:
+            self._save(3)
+            db.after_commit(self.hook(3))
+            txn.commit()
+            self._save(4)
+            db.after_commit(self.hook(4))
+            txn.rollback()
+        self.assertRegister([1, 3])
+        self.assertEqual(self.accum, [1, 3])
+
+    def test_rollback_never_accumulates_notifications(self):
+        # Repeated rollbacks must not leave notifications behind, no matter
+        # how many times a transaction fails.
+        for i in range(3):
+            with self.assertRaises(ValueError):
+                with db.atomic():
+                    self._save(i + 1)
+                    db.after_commit(self.hook(i + 1))
+                    raise ValueError('nope')
+        self.assertRegister([])
+        self.assertEqual(self.accum, [])
+
+        # The next successful commit notifies exactly once, for its own
+        # work only -- nothing from the failed attempts resurfaces.
+        with db.atomic():
+            self._save(9)
+            db.after_commit(self.hook(9))
+        self.assertRegister([9])
+        self.assertEqual(self.accum, [9])
+
+    def test_callbacks_run_after_outermost_commit(self):
+        # When notifications fire, the transaction they belonged to must
+        # already be gone -- they describe committed work, not pending work.
+        states = []
+        def observer():
+            states.append((db.in_transaction(), db.transaction_depth()))
+
+        with db.atomic():
+            db.after_commit(observer)
+            with db.atomic():
+                db.after_commit(observer)
+            states.append('inside')
+        self.assertEqual(states, ['inside', (False, 0), (False, 0)])
+
+    @requires_nested
+    def test_notification_order_reflects_registration_across_nesting(self):
+        with db.atomic():
+            db.after_commit(self.hook(1))
+            with db.atomic():
+                db.after_commit(self.hook(2))
+                with db.atomic():
+                    db.after_commit(self.hook(3))
+                db.after_commit(self.hook(4))
+            db.after_commit(self.hook(5))
+            self.assertEqual(self.accum, [])  # Nothing fires early.
+        self.assertEqual(self.accum, [1, 2, 3, 4, 5])
+
+        # Each notification fired exactly once; later transactions of the
+        # same connection stay silent.
+        with db.atomic():
+            self._save(1)
+        self.assertEqual(self.accum, [1, 2, 3, 4, 5])
+
+    @requires_nested
+    def test_savepoint_release_is_not_a_commit(self):
+        with db.atomic():
+            db.after_commit(self.hook(1))
+            with db.atomic() as sp:
+                db.after_commit(self.hook(2))
+                sp.commit()  # Releasing a savepoint must not notify.
+                self.assertEqual(self.accum, [])
+                db.after_commit(self.hook(3))
+            self.assertEqual(self.accum, [])
+        self.assertEqual(self.accum, [1, 2, 3])
+
+    @requires_nested
+    def test_savepoint_rollback_discards_only_its_own(self):
+        with db.atomic():
+            db.after_commit(self.hook(1))
+            with db.atomic() as sp:
+                db.after_commit(self.hook(2))
+                sp.rollback()  # Discards hook(2), keeps hook(1).
+                db.after_commit(self.hook(3))
+            try:
+                with db.atomic():
+                    db.after_commit(self.hook(4))
+                    raise ValueError('sp')
+            except ValueError:
+                pass
+            db.after_commit(self.hook(5))
+            self.assertEqual(self.accum, [])
+        self.assertEqual(self.accum, [1, 3, 5])
+
+    @requires_nested
+    def test_explicit_progress_within_nested_transactions(self):
+        # Caller-controlled commit/rollback and savepoints share one rule:
+        # a notification belongs to the transaction that was open when it
+        # was registered, and fires iff that transaction commits.
+        with db.atomic() as txn:
+            db.after_commit(self.hook(1))
+            with db.atomic():
+                db.after_commit(self.hook(2))
+            txn.commit()  # Both hooks belong to this commit.
+            self.assertEqual(self.accum, [1, 2])
+
+            with db.atomic() as sp:
+                db.after_commit(self.hook(3))
+                sp.rollback()  # Discards hook(3) from the new transaction.
+            db.after_commit(self.hook(4))
+            txn.rollback()  # Discards hook(4).
+            self.assertEqual(self.accum, [1, 2])
+
+            db.after_commit(self.hook(5))
+        self.assertEqual(self.accum, [1, 2, 5])
+
+    def test_transaction_obj_commit_attributes_notifications(self):
+        # A nested transaction() object's commit() really commits, so all
+        # pending notifications belong to it; its rollback() then discards
+        # only what was registered afterwards.
+        with db.transaction() as txn:
+            self._save(1)
+            db.after_commit(self.hook(1))
+            with db.transaction() as txn2:
+                self._save(2)
+                db.after_commit(self.hook(2))
+                txn2.commit()
+                self.assertEqual(self.accum, [1, 2])
+                self._save(3)
+                db.after_commit(self.hook(3))
+                txn2.rollback()  # Undoes save(3) and discards hook(3).
+        self.assertRegister([1, 2])
+        self.assertEqual(self.accum, [1, 2])
+
+    def test_reentrant_callback_at_exit_runs_immediately(self):
+        # At block exit the transaction is already gone when callbacks run,
+        # so work scheduled by a callback itself executes right away, in
+        # scheduling order.
+        def schedule():
+            self.accum.append('schedule')
+            db.after_commit(self.hook('inner'))
+
+        with db.atomic():
+            db.after_commit(schedule)
+            db.after_commit(self.hook('outer'))
+        self.assertEqual(self.accum, ['schedule', 'inner', 'outer'])
+
+    def test_reentrant_callback_explicit_commit_attribution(self):
+        # An explicit mid-block commit drains callbacks while the
+        # transaction context is still active, so work scheduled by a
+        # callback belongs to the *next* commit of that context.
+        def schedule():
+            db.after_commit(self.hook(2))
+
+        with db.atomic() as txn:
+            db.after_commit(schedule)
+            txn.commit()
+            self.assertEqual(self.accum, [])  # Deferred, not immediate.
+            db.after_commit(self.hook(3))
+        self.assertEqual(self.accum, [2, 3])  # Registration order holds.
+
+        # If the follow-up transaction rolls back instead, the deferred
+        # notification is discarded with it.
+        with db.atomic() as txn:
+            db.after_commit(schedule)
+            txn.commit()
+            txn.rollback()
+        self.assertEqual(self.accum, [2, 3])
+
+    def test_session_commit_and_rollback_drive_notifications(self):
+        # Session (caller-managed) progress follows the same contract.
+        db.session_start()
+        self._save(1)
+        db.after_commit(self.hook(1))
+        self.assertTrue(db.session_commit())
+        self.assertRegister([1])
+        self.assertEqual(self.accum, [1])
+
+        db.session_start()
+        self._save(2)
+        db.after_commit(self.hook(2))
+        self.assertTrue(db.session_rollback())
+        self.assertRegister([1])
+        self.assertEqual(self.accum, [1])
+
+    def test_after_commit_returns_callback(self):
+        # Registration returns the callback unchanged, so it can be used as
+        # a decorator; with no open transaction it still runs immediately.
+        fn = self.hook(1)
+        self.assertTrue(db.after_commit(fn) is fn)
+        self.assertEqual(self.accum, [1])
+
+
 # ===========================================================================
 # Session (context manager) behavior
 # ===========================================================================
