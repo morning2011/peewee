@@ -3704,6 +3704,10 @@ class Database(_callable_context_manager):
     index_using_precedes_table = False
     index_value_literals = False
     limit_max = None
+    # Maximum number of bound parameters a single statement may carry. When a
+    # materialized prefetch would exceed it, the key list is split into
+    # batches. None means the backend imposes no known limit.
+    max_query_params = None
     nulls_ordering = False
     returning_clause = False
     safe_create_index = True
@@ -4173,6 +4177,10 @@ class SqliteDatabase(Database):
     index_schema_prefix = True
     index_value_literals = True
     limit_max = -1
+    # SQLite rejects statements with more than SQLITE_MAX_VARIABLE_NUMBER
+    # bound variables (999 on builds prior to 3.32.0). Materialized prefetches
+    # split their key lists to stay within this conservative bound.
+    max_query_params = 999
     server_version = __sqlite_version__
     truncate_table = False
     json_methods = SqliteJSONMethods
@@ -9496,12 +9504,20 @@ class Load(Node):
                 keys.append(key)
         return keys
 
+    def _materialized_keys(self, parents):
+        # The distinct in-memory parent keys the relation is filtered on.
+        field = self._field
+        if self._is_backref:
+            get_key = lambda p: getattr(p, field.rel_field.name)
+        else:
+            get_key = lambda p: p.__data__.get(field.name)
+        return self._distinct(parents, get_key)
+
     def _link_children(self, query, parent_query, parents):
         # MATERIALIZE: use the parents' in-memory keys, not a subquery.
         field = self._field
         if self._strategy == PREFETCH_TYPE.MATERIALIZE:
-            keys = self._distinct(parents,
-                                  lambda p: getattr(p, field.rel_field.name))
+            keys = self._materialized_keys(parents)
             return query.where(field << keys)
         # Resolve the key on parent_query.model so aliased parents render
         # against their alias.
@@ -9511,26 +9527,112 @@ class Load(Node):
     def _link_parent(self, query, parent_query, parents):
         field = self._field
         if self._strategy == PREFETCH_TYPE.MATERIALIZE:
-            keys = self._distinct(parents,
-                                  lambda p: p.__data__.get(field.name))
+            keys = self._materialized_keys(parents)
             return query.where(field.rel_field << keys)
         fk = getattr(parent_query.model, field.name)
         return _relate(query, parent_query, [(field.rel_field, fk)],
                        self._strategy)
 
+    def _key_column(self):
+        # The column the materialized IN-list filters on.
+        field = self._field
+        return field if self._is_backref else field.rel_field
+
+    def _build_query(self, keys, parent_query, parents, depth):
+        # Build the relation query restricted to one batch of materialized
+        # keys. The key filter is placed wherever a single-query run would
+        # put it: inside the ranking CTE for a windowed relation, in the
+        # WHERE clause otherwise.
+        field = self._field
+        if self._is_backref and self._per_parent is not None:
+            return self._windowed_with_keys(keys, depth)
+        if self._is_backref:
+            base = self._base(field.model)
+        else:
+            base = self._base(field.rel_model)
+        return base.where(self._key_column() << keys)
+
+    def _extra_params(self, parent_query, parents, depth, database):
+        # Parameters each batch binds on top of its key list: relation
+        # filters, the per_parent bound, ranking and joins. Measured on a
+        # query with an empty key list so the key placeholders themselves
+        # (an empty IN renders as "0 = 1" and binds nothing) are excluded.
+        probe = self._build_query([], parent_query, parents, depth)
+        _, params = database.get_sql_context().parse(probe)
+        return len(params)
+
+    def _batch_size(self, extra, keys, database):
+        # Largest key batch that keeps total bound parameters within the
+        # backend's limit. The extra parameters are present in every batch,
+        # so the key slots get whatever budget remains.
+        limit = getattr(database, 'max_query_params', None)
+        if not limit:
+            return len(keys)
+        remaining = limit - extra
+        if remaining <= 0:
+            # The query alone already reaches the limit; run it as-is rather
+            # than emitting empty batches.
+            return len(keys)
+        return min(len(keys), remaining)
+
+    def _has_global_slice(self):
+        # A relation-level LIMIT/OFFSET means "N rows total" across all
+        # parents. Splitting the keys would apply that slice to every batch
+        # and change the result, so such queries must run in one shot. The
+        # windowed (per_parent) path clears LIMIT/OFFSET itself and is safe.
+        if self._is_backref and self._per_parent is not None:
+            return False
+        base = self._base(self._field.model if self._is_backref
+                          else self._field.rel_model)
+        return base._limit is not None or base._offset is not None
+
+    def _run_materialized(self, parents, parent_query, depth, database):
+        # Split the literal IN-list into batches so a large parent set stays
+        # within the backend's bound-parameter limit. Every batch carries the
+        # relation's own filters/ordering unchanged; results are concatenated
+        # before bucketing, so the mounted graph matches a single-query run.
+        keys = self._materialized_keys(parents)
+        if not keys:
+            # No keys to bind: the empty IN-list renders as "0 = 1".
+            child_query = self._build_query(keys, parent_query, parents, depth)
+            return [], child_query
+        limit = getattr(database, 'max_query_params', None)
+        if not limit or len(keys) <= limit or self._has_global_slice():
+            # No backend cap, the keys fit, or a global slice forbids
+            # partitioning: keep the single-query execution unchanged.
+            child_query = self._build_query(keys, parent_query, parents, depth)
+            return list(child_query.execute(database)), child_query
+        # Parameters every batch binds besides its share of the key list.
+        extra = self._extra_params(parent_query, parents, depth, database)
+        size = self._batch_size(extra, keys, database)
+        batches = list(chunked(keys, size)) if size < len(keys) else [keys]
+        children, queries = [], []
+        for batch in batches:
+            child_query = self._build_query(batch, parent_query, parents,
+                                            depth)
+            queries.append(child_query)
+            children.extend(child_query.execute(database))
+        # A single batch keeps the exact query object callers used to receive.
+        return children, queries[0] if len(queries) == 1 else queries
+
     def _run(self, parents, parent_query, depth=0, database=None):
         field = self._field
-        if self._is_backref:
+        if self._strategy == PREFETCH_TYPE.MATERIALIZE:
+            children, child_query = self._run_materialized(
+                parents, parent_query, depth, database)
+        elif self._is_backref:
             if self._per_parent is not None:
                 child_query = self._windowed(parent_query, parents, depth)
             else:
                 child_query = self._link_children(self._base(field.model),
                                                   parent_query, parents)
+            # The whole tree runs on the database the parent ran against.
+            children = list(child_query.execute(database))
         else:
             child_query = self._link_parent(self._base(field.rel_model),
                                             parent_query, parents)
-        # The whole tree runs on the database the parent ran against.
-        children = list(child_query.execute(database))
+            # The whole tree runs on the database the parent ran against.
+            children = list(child_query.execute(database))
         _bucket(field, self._is_backref, children, parents)
         return children, child_query
 
@@ -9573,6 +9675,37 @@ class Load(Node):
                     [pk == getattr(cte.c, pk.column_name) for pk in pks])
         # A custom projection keeps the relation's joins so selected
         # instances hydrate. A to-many join there multiplies rows.
+        if base._is_default:
+            outer = rel_model.select()
+        else:
+            outer = base.limit(None).offset(None).switch(rel_model)
+        return (outer.join(cte, on=on)
+                .where(cte.c._rn <= self._per_parent)
+                .with_cte(cte)
+                .order_by(cte.c._rn))
+
+    def _windowed_with_keys(self, keys, depth=0):
+        # Windowed (per_parent) variant of a materialized key batch: the key
+        # filter belongs inside the ranking CTE so the window partitions only
+        # over the requested parents, exactly as a single-query run does.
+        field = self._field
+        rel_model = field.model
+        base = self._base(rel_model)
+        if base._group_by is not None:
+            raise ValueError('per_parent is not supported with a grouped or '
+                             'aggregate relation query.')
+        pks = rel_model._meta.get_primary_keys()
+        order = [self._rank_term(o, pks, field)
+                 for o in (base._order_by or pks)]
+        rn = (fn.ROW_NUMBER()
+              .over(partition_by=[field], order_by=order)
+              .alias('_rn'))
+        inner = (base.select(*pks, rn).order_by().limit(None).offset(None)
+                 .group_by(*pks, field)
+                 .where(field << keys))
+        cte = inner.cte('_load_ranked_%d' % depth)
+        on = reduce(operator.and_,
+                    [pk == getattr(cte.c, pk.column_name) for pk in pks])
         if base._is_default:
             outer = rel_model.select()
         else:

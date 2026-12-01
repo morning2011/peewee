@@ -7,6 +7,13 @@ https://github.com/coleifer/peewee/releases
 
 ## master
 
+* Materialized eager loads (`with_related(Load(...,
+  strategy=PREFETCH_TYPE.MATERIALIZE))`) split a large parent-key IN-list into
+  batches so the statement stays within the backend's bound-parameter limit.
+  Filters, ordering, per-parent limits, forward/backref mounting and duplicate
+  parent keys are preserved; the mounted object graph matches a single-query
+  run. A new `Database.max_query_params` attribute (999 for SQLite) controls
+  the threshold.
 * Implementations for [pgvector](https://docs.peewee-orm.com/en/latest/peewee/postgres.html#pgvector)
   and [sqlite-vec](https://docs.peewee-orm.com/en/latest/peewee/sqlite.html#sqlite-vec)
   extensions.

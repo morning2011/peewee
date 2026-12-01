@@ -1326,3 +1326,166 @@ class TestWithRelatedNonPKFK(ModelTestCase):
                 ('a', '101'), ('a', '104'),
                 ('b', '101'), ('b', '104'),
                 ('c', '104')])
+
+
+class TestWithRelatedBatchedMaterialize(ModelTestCase):
+    # The MATERIALIZE strategy binds a literal IN-list of parent keys. A large
+    # parent set would overflow the backend's bound-parameter limit, so the
+    # key list is split into batches whose union still reproduces the object
+    # graph of a single-query run.
+    requires = [User, Reaction, Tweet, Favorite]
+    param_cap = 100
+    n_users = 250
+
+    def setUp(self):
+        super(TestWithRelatedBatchedMaterialize, self).setUp()
+        self._saved_cap = self.database.max_query_params
+        self.database.max_query_params = self.param_cap
+        with self.database.atomic():
+            # Two tweets per user, with distinct timestamps so ordering and
+            # per_parent ranking are observable.
+            for i in range(self.n_users):
+                user = User.create(username='u%04d' % i)
+                Tweet.create(user=user, content='%da' % i, timestamp=1)
+                Tweet.create(user=user, content='%db' % i, timestamp=2)
+
+    def tearDown(self):
+        self.database.max_query_params = self._saved_cap
+        super(TestWithRelatedBatchedMaterialize, self).tearDown()
+
+    def _child_queries(self):
+        return [record.msg for record in self.history
+                if 'FROM "tweet"' in record.msg[0]]
+
+    def _queries_for(self, table):
+        return [record.msg for record in self.history
+                if 'FROM "%s"' % table in record.msg[0]]
+
+    def test_backref_batched_complete_graph(self):
+        query = (User
+                 .select().order_by(User.id)
+                 .with_related(Load(User.tweets,
+                                    strategy=PREFETCH_TYPE.MATERIALIZE)))
+        users = list(query)
+        self.assertEqual(len(users), self.n_users)
+        # No child is dropped by the partitioning.
+        self.assertEqual(sum(len(u.tweets) for u in users),
+                         2 * self.n_users)
+        # Each batch stays within the backend cap.
+        child_queries = self._child_queries()
+        self.assertGreater(len(child_queries), 1)
+        for sql, params in child_queries:
+            self.assertLessEqual(len(params), self.param_cap)
+            self.assertIn(' IN (', sql)
+        # The batches partition the parent keys without overlap or omission.
+        bound = sorted(pk for _, params in child_queries for pk in params)
+        self.assertEqual(bound, [u.id for u in User.select().order_by(User.id)])
+
+    def test_backref_batched_preserves_order_and_filter(self):
+        tweets = (Tweet.select()
+                  .where(Tweet.timestamp == 2)
+                  .order_by(Tweet.timestamp.desc()))
+        query = (User
+                 .select().order_by(User.id)
+                 .with_related(Load(User.tweets, tweets,
+                                    strategy=PREFETCH_TYPE.MATERIALIZE)))
+        users = list(query)
+        # The relation filter applies to every batch.
+        self.assertEqual(sum(len(u.tweets) for u in users), self.n_users)
+        for user in users:
+            self.assertEqual([t.timestamp for t in user.tweets], [2])
+        for sql, params in self._child_queries():
+            # The filter's bound value rides along in every batch.
+            self.assertIn(2, params)
+
+    def test_forward_fk_batched(self):
+        query = (Tweet
+                 .select().order_by(Tweet.id)
+                 .with_related(Load(Tweet.user,
+                                    strategy=PREFETCH_TYPE.MATERIALIZE)))
+        tweets = list(query)
+        self.assertTrue(all(t.user is not None for t in tweets))
+        self.assertTrue(all(t.user.id == t.user_id for t in tweets))
+        parent_queries = self._queries_for('user')
+        self.assertGreater(len(parent_queries), 1)
+        self.assertTrue(all(len(params) <= self.param_cap
+                            for _, params in parent_queries))
+
+    def test_duplicate_parent_keys_deduped_per_batch(self):
+        # A join-fanned parent repeats rows; the distinct key set (not the row
+        # count) drives the batches, and every copy keeps its full backref.
+        query = (User
+                 .select().join(Tweet).where(Tweet.timestamp == 1)
+                 .order_by(User.id)
+                 .with_related(Load(User.tweets,
+                                    strategy=PREFETCH_TYPE.MATERIALIZE)))
+        rows = list(query)
+        self.assertEqual(len(rows), self.n_users)
+        self.assertTrue(all(len(u.tweets) == 2 for u in rows))
+        bound = sum(len(params) for _, params in self._child_queries())
+        self.assertEqual(bound, self.n_users)
+
+    def test_per_parent_batched_inside_ranking_cte(self):
+        tweets = Tweet.select().order_by(Tweet.timestamp.desc())
+        query = (User
+                 .select().order_by(User.id)
+                 .with_related(Load(User.tweets, tweets,
+                                    strategy=PREFETCH_TYPE.MATERIALIZE,
+                                    per_parent=1)))
+        users = list(query)
+        # Exactly the top-1 tweet per user survives across every batch.
+        self.assertEqual(sum(len(u.tweets) for u in users), self.n_users)
+        self.assertTrue(all(u.tweets[0].timestamp == 2 for u in users))
+        ranked = [(sql, params) for sql, params in
+                  (record.msg for record in self.history)
+                  if '_load_ranked' in sql]
+        self.assertGreater(len(ranked), 1)
+        for sql, params in ranked:
+            self.assertLessEqual(len(params), self.param_cap)
+            # The key IN-list must filter inside the ranking CTE, and the
+            # per_parent bound must be present once per batch.
+            self.assertLess(sql.index(' IN ('), sql.index(') SELECT'))
+            self.assertEqual(params[-1], 1)
+
+    def test_nested_chain_batched_at_each_level(self):
+        spec = (Load(User.tweets, strategy=PREFETCH_TYPE.MATERIALIZE)
+                .then(Load(Tweet.favorites,
+                           strategy=PREFETCH_TYPE.MATERIALIZE)))
+        like = Reaction.create(name='like')
+        # A favorite on the second tweet of every user.
+        for i in range(self.n_users):
+            tweet = Tweet.get(Tweet.content == '%db' % i)
+            Favorite.create(tweet=tweet, reaction=like)
+        users = list(User.select().order_by(User.id).with_related(spec))
+        mounted = sum(len(t.favorites) for u in users for t in u.tweets)
+        self.assertEqual(mounted, self.n_users)
+        tweet_queries = [p for _, p in self._queries_for('tweet')]
+        favorite_queries = [p for _, p in self._queries_for('favorite')]
+        self.assertGreater(len(tweet_queries), 1)
+        self.assertGreater(len(favorite_queries), 1)
+        self.assertTrue(all(len(p) <= self.param_cap for p in tweet_queries))
+        self.assertTrue(all(len(p) <= self.param_cap
+                            for p in favorite_queries))
+
+    def test_global_limit_not_partitioned(self):
+        # A relation-level LIMIT means N rows total; batching would apply it
+        # per batch and change the result, so such a query runs in one shot.
+        tweets = Tweet.select().order_by(Tweet.timestamp).limit(5)
+        query = (User
+                 .select().order_by(User.id)
+                 .with_related(Load(User.tweets, tweets,
+                                    strategy=PREFETCH_TYPE.MATERIALIZE)))
+        users = list(query)
+        self.assertEqual(sum(len(u.tweets) for u in users), 5)
+        self.assertEqual(len(self._child_queries()), 1)
+
+    def test_small_set_single_query(self):
+        # Below the cap the shape is unchanged: exactly one relation query.
+        self.database.max_query_params = 100000
+        users = list(User
+                     .select().order_by(User.id)
+                     .with_related(Load(User.tweets,
+                                        strategy=PREFETCH_TYPE.MATERIALIZE)))
+        self.assertEqual(sum(len(u.tweets) for u in users),
+                         2 * self.n_users)
+        self.assertEqual(len(self._child_queries()), 1)
