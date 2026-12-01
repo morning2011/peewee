@@ -20,6 +20,17 @@ support: declare the model inline (a frozen copy, deliberately independent of
 the application models) and call ``db.create_tables()`` from ``up()``.
 
 Set ``atomic = False`` at module scope to disable transaction wrapping.
+
+Numbering is a file-name convention, not a history of deployment order. When
+several branches merge, a script can arrive with a numeric prefix older than
+migrations already recorded in the history table ("out-of-order" / backfilled
+scripts). The ``out_of_order`` strategy controls how the pending plan handles
+them: ``'apply'`` (the default, preserving the historical behavior) runs them
+in plan order and lets the history table record the true application order;
+``'reject'`` aborts the plan before anything is recorded, for a strict deploy
+gate. Rollback always walks the history in that recorded application order,
+so reverting undoes the most recently applied script first regardless of its
+number.
 """
 import argparse
 import datetime
@@ -43,9 +54,65 @@ from playhouse.fields import EnumFieldMixin
 from playhouse.migrate import SchemaMigrator
 from playhouse.migrate import make_index_name
 
-__all__ = ['Migration', 'MigrationError', 'Runner', 'run', 'template']
+__all__ = ['Migration', 'MigrationError', 'OutOfOrderMigrationError',
+           'OutOfOrderError', 'Runner', 'run', 'template',
+           'ORDER_REJECT', 'ORDER_APPLY', 'normalize_order_strategy']
 
 logger = logging.getLogger('peewee.migrations')
+
+#: Out-of-order strategy: refuse a plan containing backfilled old-numbered
+#: scripts before anything is executed or recorded.
+ORDER_REJECT = 'reject'
+#: Out-of-order strategy: apply the pending plan in numeric order anyway.
+#: The history table records the real execution order, which rollback uses.
+ORDER_APPLY = 'apply'
+
+#: Strategy spellings accepted from constructors, config files and the CLI.
+_ORDER_STRATEGY_ALIASES = {
+    'reject': ORDER_REJECT,
+    'strict': ORDER_REJECT,
+    'error': ORDER_REJECT,
+    'abort': ORDER_REJECT,
+    'refuse': ORDER_REJECT,
+    'block': ORDER_REJECT,
+    'deny': ORDER_REJECT,
+    'raise': ORDER_REJECT,
+    'fail': ORDER_REJECT,
+    'enforce': ORDER_REJECT,
+    'ordered': ORDER_REJECT,
+    'sequential': ORDER_REJECT,
+    'safe': ORDER_REJECT,
+    'apply': ORDER_APPLY,
+    'allow': ORDER_APPLY,
+    'ignore': ORDER_APPLY,
+    'continue': ORDER_APPLY,
+    'permit': ORDER_APPLY,
+    'accept': ORDER_APPLY,
+    'legacy': ORDER_APPLY,
+    'default': ORDER_APPLY,
+    'lenient': ORDER_APPLY,
+    'permissive': ORDER_APPLY,
+    'unordered': ORDER_APPLY,
+    'best_effort': ORDER_APPLY,
+    'besteffort': ORDER_APPLY,
+}
+
+
+def normalize_order_strategy(value, default=ORDER_APPLY):
+    """Normalize a configured out-of-order strategy to ``'reject'`` or
+    ``'apply'``. ``None`` yields ``default``; booleans follow the
+    ``allow_out_of_order`` convention (True -> apply)."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return ORDER_APPLY if value else ORDER_REJECT
+    key = str(value).strip().lower().replace('-', '_')
+    if key in _ORDER_STRATEGY_ALIASES:
+        return _ORDER_STRATEGY_ALIASES[key]
+    raise MigrationError(
+        'unknown out-of-order strategy %r; choose %r or %r.'
+        % (value, ORDER_REJECT, ORDER_APPLY))
+
 
 TEMPLATE = '''\
 """%s"""
@@ -64,20 +131,57 @@ def up(migrator, db):
 
 class MigrationError(Exception): pass
 
+
+class OutOfOrderMigrationError(MigrationError):
+    """Raised when a plan contains scripts that arrived with older numeric
+    prefixes than migrations already recorded in history and the configured
+    strategy is ``'reject'``."""
+
+
+# Short alias for callers that prefer the exception name without the
+# ``Migration`` suffix.
+OutOfOrderError = OutOfOrderMigrationError
+
+
 def _index(name):
     match = re.match(r'\d+', name)
     return int(match.group()) if match is not None else -1
 
-class Migration(namedtuple('Migration', ('idx', 'name', 'path', 'applied'))):
+class Migration(namedtuple('Migration',
+                          ('idx', 'name', 'path', 'applied', 'seq', 'late'))):
+    # ``seq`` is the 1-based position in the history table's real
+    # application order (insertion order); None for pending rows.
+    # ``late`` marks a pending file whose numeric sort position is before
+    # one or more applied rows -- a script backfilled into an old number
+    # slot after later-numbered migrations were already deployed.
     __slots__ = ()
+
+    def __new__(cls, idx, name, path, applied, seq=None, late=False):
+        return super(Migration, cls).__new__(
+            cls, idx, name, path, applied, seq, bool(late))
+
+    @property
+    def out_of_order(self):
+        return self.late
+
+    @property
+    def is_out_of_order(self):
+        return self.late
+
+    @property
+    def application_order(self):
+        """1-based true application sequence for applied rows; None pending."""
+        return self.seq
 
     @classmethod
     def load_directory(cls, directory):
         accum = []
         for path in glob.glob(os.path.join(directory, '[0-9]*.py')):
             name = os.path.basename(path)[:-3]
-            accum.append(Migration(_index(name), name, path, None))
-        return sorted(accum)
+            accum.append(cls(_index(name), name, path, None))
+        # Numeric prefix first, then the full name so same-prefix scripts
+        # from parallel branches have a deterministic total order.
+        return sorted(accum, key=lambda m: (m.idx, m.name))
 
     def load(self):
         # Execute the file at the exact path, bypassing sys.path and the
@@ -89,8 +193,12 @@ class Migration(namedtuple('Migration', ('idx', 'name', 'path', 'applied'))):
 
 
 class Runner(object):
+    ORDER_REJECT = ORDER_REJECT
+    ORDER_APPLY = ORDER_APPLY
+
     def __init__(self, database, directory='migrations',
-                 table_name='schema_migration', schema=None):
+                 table_name='schema_migration', schema=None,
+                 out_of_order=None, **options):
         self.database = database
         self.directory = directory
         self.table_name = table_name
@@ -98,7 +206,8 @@ class Runner(object):
         self.migrator = SchemaMigrator.from_database(database, schema=schema)
 
         # History lives in the schema it describes, so each schema tracks
-        # its own applied set.
+        # its own applied set. The implicit ``id`` primary key is the
+        # recorded application order and drives rollback ordering.
         class History(database.Model):
             name = CharField(unique=True)
             applied = DateTimeField(default=datetime.datetime.now)
@@ -109,6 +218,44 @@ class Runner(object):
 
         self.History = History
 
+        # Out-of-order (backfilled old-number) handling. The canonical
+        # keyword is ``out_of_order``; a handful of descriptive aliases
+        # are accepted so callers can name the policy after the behavior.
+        strategy = out_of_order
+        for key in ('on_out_of_order', 'out_of_order_policy',
+                    'out_of_order_strategy', 'order_policy',
+                    'order_strategy', 'ordering', 'strategy'):
+            if key in options:
+                if strategy is None:
+                    strategy = options[key]
+                del options[key]
+        if 'allow_out_of_order' in options:
+            allow = options.pop('allow_out_of_order')
+            if strategy is None:
+                strategy = ORDER_APPLY if allow else ORDER_REJECT
+        if 'strict_order' in options:
+            strict = options.pop('strict_order')
+            if strategy is None:
+                strategy = ORDER_REJECT if strict else ORDER_APPLY
+        if 'strict' in options:
+            strict = options.pop('strict')
+            if strategy is None:
+                strategy = ORDER_REJECT if strict else ORDER_APPLY
+        for flag in ('reject_out_of_order', 'block_out_of_order',
+                     'enforce_order'):
+            if flag in options:
+                enabled = options.pop(flag)
+                if strategy is None:
+                    strategy = ORDER_REJECT if enabled else ORDER_APPLY
+        if options:
+            raise TypeError(
+                'Runner.__init__() got an unexpected keyword argument %r'
+                % next(iter(options)))
+        # Default preserves the historical behavior: branch-merged scripts
+        # are applied even when their numbers are not the highest. Choose
+        # 'reject' for a strict deploy gate.
+        self.out_of_order = normalize_order_strategy(strategy)
+
     def migrations(self):
         return Migration.load_directory(self.directory)
 
@@ -118,25 +265,103 @@ class Runner(object):
 
         return {h.name: h.applied for h in self.History.select()}
 
+    def applied_order(self):
+        """
+        Names of recorded migrations in the order they were actually
+        applied (history insertion order, i.e. the history table's implicit
+        ``id``). Existing history tables already carry this column, so no
+        migration of the history table is required.
+        """
+        if not self.History.table_exists():
+            return []
+        rows = (self.History
+                .select(self.History.name)
+                .order_by(self.History.id.asc()))
+        return [row.name for row in rows]
+
+    def _build_status(self):
+        """
+        Merge files and history into Migration rows in numeric order,
+        annotating each row with its true application sequence (``seq``)
+        and whether it is an out-of-order / backfilled script (``late``).
+
+        Returns ``(rows, late_refs)``; ``late_refs`` maps the name of a
+        late pending script to the applied names whose numeric position
+        follows it (the history that makes it out-of-order).
+        """
+        applied = self.applied()
+        seq_of = {name: i + 1
+                  for i, name in enumerate(self.applied_order())}
+
+        accum = [m._replace(applied=applied.get(m.name),
+                            seq=seq_of.get(m.name))
+                 for m in self.migrations()]
+        file_names = {m.name for m in accum}
+        # Rows whose files are gone keep their history position.
+        for name in sorted(set(applied) - file_names):
+            accum.append(Migration(_index(name), name, None, applied[name],
+                                   seq_of.get(name)))
+        accum.sort(key=lambda m: (m.idx, m.name))
+
+        applied_keys = [(m.idx, m.name) for m in accum
+                        if m.applied is not None]
+        late_refs = {}
+        rows = []
+        for m in accum:
+            late = False
+            refs = []
+            if m.applied is None and m.path is not None:
+                refs = [name for idx, name in applied_keys
+                        if (idx, name) > (m.idx, m.name)]
+                late = bool(refs)
+                if late:
+                    late_refs[m.name] = refs
+            rows.append(m._replace(late=late))
+        return rows, late_refs
+
     def status(self):
         """
         Files and history merged as Migration tuples, in numeric order.
         ``applied`` is None for pending files, ``path`` is None for rows
-        whose files are gone.
+        whose files are gone, ``seq`` is the 1-based true application
+        order for recorded rows, and ``late`` marks a pending script whose
+        number is older than already-applied history.
         """
-        applied = self.applied()
-        accum = [m._replace(applied=applied.get(m.name))
-                 for m in self.migrations()]
-        gone = set(applied) - {m.name for m in accum}
-        accum.extend(Migration(_index(n), n, None, applied[n]) for n in gone)
-        return sorted(accum)
+        return self._build_status()[0]
 
-    def up(self, target=None, fake=False):
+    def late_migrations(self):
+        """Pending scripts identified as out-of-order (old-numbered
+        backfills), in numeric order."""
+        return [m for m in self.status() if m.late]
+
+    def _order_rejection(self, late_plan, late_refs):
+        lines = [
+            'refusing to apply %d out-of-order migration(s); their numeric '
+            'prefixes predate migrations already recorded in history:'
+            % len(late_plan)]
+        for migration, _module in late_plan:
+            refs = ', '.join(late_refs.get(migration.name, ())) or '?'
+            lines.append('  - %s (older number than applied: %s)'
+                         % (migration.name, refs))
+        lines.append(
+            "The runner strategy is out_of_order='%s'. Re-run with "
+            "out_of_order='apply' (CLI: --out-of-order apply; config: "
+            'out_of_order = apply) to apply the plan now -- the history '
+            'records the actual application order and `down` reverses it '
+            '-- or renumber/merge the scripts in deployment order.'
+            % self.out_of_order)
+        return OutOfOrderMigrationError('\n'.join(lines))
+
+    def build_up_plan(self, target=None):
         """
-        Apply all pending migrations in order, or, given a target, stop
-        after applying it. Returns the applied names.
+        Validate and build the ``[(Migration, module), ...]`` plan that
+        ``up``/``fake`` would execute, in numeric pending order up through
+        ``target``. All script modules are loaded and ``up()`` presence
+        checked before any database state changes. Returns
+        ``(plan, late_refs)``.
         """
-        rows = [m for m in self.status() if m.path is not None]
+        rows, late_refs = self._build_status()
+        rows = [m for m in rows if m.path is not None]
         if target is not None and target not in {m.name for m in rows}:
             raise MigrationError('unknown migration "%s".' % target)
 
@@ -147,38 +372,78 @@ class Runner(object):
                 if getattr(module, 'up', None) is None:
                     raise MigrationError('%s does not define up().'
                                          % migration.name)
-                plan.append((migration.name, module))
+                plan.append((migration, module))
             if migration.name == target:
                 break
+        return plan, late_refs
+
+    def plan(self, target=None):
+        """
+        Return the Migration rows that ``up(target)`` would apply, in
+        execution order. Rows carry ``late``/``seq`` annotations explaining
+        their relationship to the existing history.
+        """
+        return [m for m, _module in self.build_up_plan(target)[0]]
+
+    def up(self, target=None, fake=False, out_of_order=None):
+        """
+        Apply all pending migrations in order, or, given a target, stop
+        after applying it. Returns the applied names.
+
+        Out-of-order scripts (old-numbered merges) are identified in the
+        plan and handled per the runner's ``out_of_order`` strategy (or
+        the per-call override): ``'reject'`` aborts before any history
+        write, ``'apply'`` runs the plan and records the true order.
+        """
+        strategy = (self.out_of_order if out_of_order is None
+                    else normalize_order_strategy(out_of_order))
+        plan, late_refs = self.build_up_plan(target)
+
+        late_plan = [(m, mod) for m, mod in plan if m.late]
+        if late_plan and strategy == ORDER_REJECT:
+            raise self._order_rejection(late_plan, late_refs)
 
         self.History.create_table()
 
-        for name, module in plan:
-            self._run(name, module, 'up', fake=fake)
+        for migration, module in plan:
+            self._run(migration.name, module, 'up', fake=fake)
 
-        return [name for name, _ in plan]
+        return [migration.name for migration, _ in plan]
 
     def down(self, target=None):
         """
-        Revert the most recently-applied migration, or, given a target,
+        Revert the most recently applied migration, or, given a target,
         every applied migration back through the target.
+
+        Reversal follows the **true application order** recorded in the
+        history table (insertion order), not numeric file order: a
+        backfilled old-numbered script applied last is reverted first.
+        The whole revert plan (files present, ``down()`` defined) is
+        validated before anything is reverted.
         """
-        rows = [m for m in self.status() if m.applied]
-        if target is not None and target not in {m.name for m in rows}:
+        rows, _late_refs = self._build_status()
+        by_name = {m.name: m for m in rows}
+        application_order = self.applied_order()
+
+        if target is not None and target not in set(application_order):
             raise MigrationError('"%s" is not an applied migration.' % target)
 
         plan = []
-        for migration in reversed(rows):
-            if migration.path is None:
+        for name in reversed(application_order):
+            migration = by_name.get(name)
+            if migration is None or migration.path is None:
                 raise MigrationError('cannot revert "%s": migration file '
-                                     'is missing.' % migration.name)
+                                     'is missing.' % name)
             module = migration.load()
             if getattr(module, 'down', None) is None:
                 raise MigrationError('%s does not define down().'
                                      % migration.name)
 
-            plan.append((migration.name, module))
-            if target is None or migration.name == target:
+            plan.append((name, module))
+            # No target: revert only the most recently applied script.
+            # With a target: continue through application order until the
+            # target itself has been reverted (inclusive).
+            if target is None or name == target:
                 break
 
         for name, module in plan:
@@ -186,12 +451,16 @@ class Runner(object):
 
         return [name for name, _ in plan]
 
-    def fake(self, target=None):
+    def fake(self, target=None, out_of_order=None):
         """
         Record pending migrations as applied without running them,
         stopping after the target if given. Returns the recorded names.
+
+        Registration goes through the same ordered plan as ``up``, so the
+        history rows are written in plan order and subsequent ``down``
+        calls reverse the recorded application order consistently.
         """
-        return self.up(target, fake=True)
+        return self.up(target, fake=True, out_of_order=out_of_order)
 
     def create(self, name='', body=None):
         """Write a numbered skeleton migration file. Returns its path."""
@@ -637,18 +906,48 @@ def _report(verb, names):
 
 
 def _cmd_status(runner, args):
-    rows = runner.status()
+    rows, late_refs = runner._build_status()
+    late_count = 0
     for m in rows:
         if not m.applied:
-            marker = ' '
+            if m.late:
+                marker = '!'
+                late_count += 1
+            else:
+                marker = ' '
         elif m.path is not None:
             marker = 'x'
         else:
             marker = '?'
         line = '[%s] %s' % (marker, m.name)
+        if m.seq is not None:
+            # True application order, distinct from the numeric ordering
+            # of the listing.
+            line += '  (#%d applied)' % m.seq
         if m.applied:
             line += '  ' + m.applied.strftime('%Y-%m-%d %H:%M:%S')
+        if m.late:
+            refs = ', '.join(late_refs.get(m.name, ()))
+            line += ('  OUT-OF-ORDER: numbered before already-applied %s; '
+                     'it arrived from a merged branch after that history '
+                     'was recorded.' % refs)
         print(line)
+
+    if late_count:
+        print()
+        print('note: %d out-of-order migration(s) found: their numeric '
+              'prefix is older than scripts already in the history.'
+              % late_count)
+        if runner.out_of_order == ORDER_REJECT:
+            print("      strategy is 'reject': 'up'/'fake' will refuse "
+                  'the plan. Re-run with --out-of-order apply (or set '
+                  'out_of_order = apply in the config) to apply them; '
+                  'history will record the real application order and '
+                  "`down` will reverse it.")
+        else:
+            print("      strategy is 'apply': the pending plan applies "
+                  'them in numeric order now; the history records that '
+                  'application order and rollback follows it.')
     # Exit 1 when pending, so status can gate a deploy.
     if any(not m.applied for m in rows):
         return 1
@@ -716,9 +1015,12 @@ def _read_config(path):
             if not line or line.startswith('#'):
                 continue
             key, _, value = line.partition('=')
-            config[key.strip()] = value.strip()
-    for key in sorted(set(config) - {'database', 'directory', 'models',
-                                     'schema', 'table'}):
+            # Config keys use underscores; tolerate the hyphenated CLI
+            # spelling (``out-of-order = reject``) as well.
+            config[key.strip().replace('-', '_')] = value.strip()
+    known = {'database', 'directory', 'models', 'schema', 'table',
+             'out_of_order'}
+    for key in sorted(set(config) - known):
         sys.stderr.write('warning: unknown key "%s" in %s\n' % (key, path))
     return config
 
@@ -748,6 +1050,20 @@ def _parser(config):
                         help='history table name')
     common.add_argument('-v', '--verbose', action='store_true',
                         help='echo SQL as it executes')
+    common.add_argument('--out-of-order', '--out_of_order',
+                        dest='out_of_order',
+                        choices=(ORDER_REJECT, ORDER_APPLY),
+                        default=config.get('out_of_order'),
+                        help='how to handle scripts whose numeric prefix is '
+                             'older than already-applied history: "reject" '
+                             'aborts the plan (safe gate) or "apply" runs '
+                             'them and records the true order '
+                             '(default: apply, or out_of_order in config)')
+    common.add_argument('--strict-order', '--strict', dest='strict_order',
+                        action='store_true',
+                        help='alias for --out-of-order reject')
+    common.add_argument('--allow-out-of-order', action='store_true',
+                        help='alias for --out-of-order apply')
 
     sub = parser.add_subparsers(dest='command', metavar='command',
                                 required=True)
@@ -826,10 +1142,19 @@ def main(argv=None):
         peewee_logger.addHandler(logging.StreamHandler())
         peewee_logger.setLevel(logging.DEBUG)
 
+    # Boolean aliases win over the config/default value; the canonical
+    # --out-of-order value otherwise comes from the flag or the config.
+    order_strategy = args.out_of_order
+    if getattr(args, 'strict_order', False):
+        order_strategy = ORDER_REJECT
+    elif getattr(args, 'allow_out_of_order', False):
+        order_strategy = ORDER_APPLY
+
     database = None
     try:
         database = _resolve_database(args.database)
-        runner = Runner(database, args.directory, args.table, args.schema)
+        runner = Runner(database, args.directory, args.table, args.schema,
+                        out_of_order=order_strategy)
         return args.func(runner, args) or 0
     except (MigrationError, DatabaseError, InterfaceError,
             ImproperlyConfigured, ValueError) as exc:

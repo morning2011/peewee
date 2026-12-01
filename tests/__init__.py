@@ -72,6 +72,8 @@ from . import kv
 MODULES.append(kv)
 from . import migrations
 MODULES.append(migrations)
+from . import migrations_out_of_order
+MODULES.append(migrations_out_of_order)
 from . import mysql_ext
 MODULES.append(mysql_ext)
 from . import pgvector

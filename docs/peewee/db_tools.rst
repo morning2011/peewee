@@ -915,6 +915,90 @@ a TODO comment:
        migrator.migrate(migrator.drop_column('user', 'karma'))
        migrator.migrate(migrator.drop_table('note'))
 
+.. _migration-out-of-order:
+
+Out-of-order migrations
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The numeric prefix is a file-name convention; it is not the order in which
+scripts were applied in production. When several development branches each
+number their own migrations and are merged into one directory, a script can
+arrive with a prefix older than migrations that are already recorded in the
+history table. For example, production may already have applied
+``0001_init``, ``0002_main`` and ``0003_main`` when a merged branch adds
+``0002_branch`` (or even ``0001_branch``).
+
+The runner detects these *out-of-order* (backfilled old-number) scripts when
+building the pending plan: a pending file is flagged when its numeric sort
+position precedes one or more applied history rows. ``pwmigrate status``
+makes the relationship explicit:
+
+.. code-block:: console
+
+   $ pwmigrate status
+   [!] 0002_branch  OUT-OF-ORDER: numbered before already-applied 0002_main, 0003_main; it arrived from a merged branch after that history was recorded.
+   [x] 0001_init   (#1 applied)  2026-12-01 10:00:00
+   [x] 0002_main   (#2 applied)  2026-12-01 10:05:00
+   [x] 0003_main   (#3 applied)  2026-12-01 10:10:00
+
+The ``(#N applied)`` sequence is the real application order taken from the
+history table's insertion order (its implicit ``id`` column), which can differ
+from the numeric order of the listing. ``[!]`` marks an out-of-order pending
+script; ``[ ]`` is an ordinary pending script, ``[x]`` applied with its file
+present and ``[?]`` an applied row whose file is missing.
+
+The ``out_of_order`` strategy chooses what ``up`` and ``fake`` do with the
+plan:
+
+* ``apply`` (the default, preserving the historical behavior) applies the
+  pending scripts in numeric plan order. A backfilled script therefore runs
+  *after* the existing history and is recorded last, so the history reflects
+  the true deployment order.
+* ``reject`` aborts the plan with a ``MigrationError`` (CLI exit code 2)
+  before any migration runs or history row is written, listing the offending
+  scripts and the applied rows that outrank them. Use it as a deploy gate
+  when old-numbered merges should be renumbered or deliberately ordered
+  first.
+
+Configure the strategy on the :class:`~playhouse.migrations.Runner`:
+
+.. code-block:: python
+
+   runner = Runner(db, directory='migrations', out_of_order='reject')
+   runner.up()                       # raises OutOfOrderMigrationError
+   runner.up(out_of_order='apply')  # per-call override
+
+or on the command line / config file:
+
+.. code-block:: console
+
+   $ pwmigrate up --out-of-order reject
+   $ pwmigrate up --strict-order          # alias for --out-of-order reject
+   $ pwmigrate up --allow-out-of-order     # alias for --out-of-order apply
+
+.. code-block:: ini
+
+   # .pwmigrate
+   database = app.settings.db
+   directory = migrations
+   out_of_order = reject   # or apply; the hyphenated ``out-of-order`` key is also accepted
+
+Rollback follows the same recorded application order. ``down`` reverses the
+history from the most recently recorded row backwards -- so a backfilled
+script that was applied last is reverted first, even though its number is
+smaller. ``down target`` reverts every migration recorded at or after the
+target's application position, inclusive; ``fake`` writes its registration
+rows through the same ordered plan, so a faked set is later reversed in the
+same order. Existing ``schema_migration`` tables need no change: the runner
+uses the implicit primary key every history table already has.
+
+A plan that fails validation (unknown target, a missing file or ``down()``,
+or the ``reject`` policy) aborts before anything is reverted or recorded. If
+a script fails while running, its own history row is never written (and on
+transactional databases the migration's DDL and history insert roll back
+together); earlier, genuinely completed migrations keep their truthful
+history rows.
+
 Command line
 ^^^^^^^^^^^^
 
@@ -997,6 +1081,9 @@ Recognized keys:
 * ``models`` - models module, read by ``diff``, ``initial`` and ``generate``
 * ``schema`` - schema containing the tables to be migrated
 * ``table`` - history table name
+* ``out_of_order`` - strategy for old-numbered merged scripts: ``apply``
+  (default) or ``reject`` (the hyphenated ``out-of-order`` spelling is also
+  accepted)
 
 The file is read from the working directory only. A different config
 file is named with ``-c``. Unrecognized keys warn on stderr. Arguments
@@ -1008,13 +1095,13 @@ Commands
 +--------------+------------------------------------------------------------+
 | Command      | Meaning                                                    |
 +==============+============================================================+
-| ``status``   | List migrations and applied timestamps.                    |
+| ``status``   | List migrations, application order and out-of-order flags. |
 +--------------+------------------------------------------------------------+
 | ``up``       | Apply pending migrations in order, stopping after          |
 |              | ``target`` when given.                                     |
 +--------------+------------------------------------------------------------+
-| ``down``     | Revert the most recent migration, or everything back       |
-|              | through ``target``, newest first.                          |
+| ``down``     | Revert in true application order: newest recorded first,   |
+|              | back through ``target`` inclusive.                         |
 +--------------+------------------------------------------------------------+
 | ``initial``  | Generate the first migration from the models, assuming an  |
 |              | empty database.                                            |
@@ -1023,25 +1110,30 @@ Commands
 +--------------+------------------------------------------------------------+
 | ``generate`` | Generate a migration from the schema diff.                 |
 +--------------+------------------------------------------------------------+
-| ``fake``     | Record pending migrations as applied without running them, |
-|              | stopping after ``target`` when given.                      |
+| ``fake``     | Record pending migrations as applied without running them; |
+|              | same ordered plan and strategy as ``up``.                  |
 +--------------+------------------------------------------------------------+
 | ``diff``     | Print schema differences against a models module.          |
 +--------------+------------------------------------------------------------+
 
 Command-line options:
 
-+--------+---------------------------------------------------+--------------------+
-| Option | Meaning                                           | Example            |
-+========+===================================================+====================+
-| ``-d`` | Migrations directory (default ``migrations``)     | ``-d db/schema``   |
-+--------+---------------------------------------------------+--------------------+
-| ``-t`` | History table name (default ``schema_migration``) |                    |
-+--------+---------------------------------------------------+--------------------+
-| ``-v`` | Echo SQL as it executes                           |                    |
-+--------+---------------------------------------------------+--------------------+
-| ``-c`` | Config file supplying defaults                    | ``-c pw.conf``     |
-+--------+---------------------------------------------------+--------------------+
++---------------------+---------------------------------------------------+------------------------------+
+| Option              | Meaning                                           | Example                      |
++=====================+===================================================+==============================+
+| ``-d``              | Migrations directory (default ``migrations``)     | ``-d db/schema``             |
++---------------------+---------------------------------------------------+------------------------------+
+| ``-t``              | History table name (default ``schema_migration``) |                              |
++---------------------+---------------------------------------------------+------------------------------+
+| ``-v``              | Echo SQL as it executes                           |                              |
++---------------------+---------------------------------------------------+------------------------------+
+| ``--out-of-order``  | How to handle old-numbered merged scripts:        | ``--out-of-order reject``    |
+|                     | ``reject`` aborts the plan; ``apply`` runs the    |                              |
+|                     | plan and records the true application order.      |                              |
+|                     | Aliases are documented above.                     |                              |
++---------------------+---------------------------------------------------+------------------------------+
+| ``-c``              | Config file supplying defaults                    | ``-c pw.conf``               |
++---------------------+---------------------------------------------------+------------------------------+
 
 ``status`` exits 0 when the database is current and 1 when migrations
 are pending, so it can gate a deploy. Validation and database errors
@@ -1049,11 +1141,18 @@ exit 2.
 
 Behavior:
 
-* Files apply in numeric order (the prefix is parsed as an integer, so
-  ``2_x.py`` runs before ``10_y.py``). Applied names are recorded in a
-  history table (default ``schema_migration``), exposed as a model at
-  ``runner.History``. The history is a set, so migrations merged in from
-  a branch are applied even when their numbers are not the highest.
+* Files are listed and planned in numeric order (the prefix is parsed as an
+  integer, so ``2_x.py`` sorts before ``10_y.py``; equal prefixes break ties
+  by name). Applied names are recorded in a history table (default
+  ``schema_migration``), exposed as a model at ``runner.History``. The
+  history table's implicit ``id`` is the real application order.
+* A pending script whose numeric position is older than an already-applied
+  row is an *out-of-order* backfill from a merged branch. The
+  ``out_of_order`` strategy (``apply`` by default, or ``reject``) decides
+  whether the plan runs or aborts; ``status`` flags these rows with ``[!]``
+  and explains the relationship. Rollback always reverses the recorded
+  application order, not the numeric listing order, and ``fake`` registers
+  through the same ordered plan. See :ref:`migration-out-of-order`.
 * On Postgres and SQLite, each migration and its history row are wrapped
   in a single transaction, so a failure rolls back cleanly. MySQL DDL
   commits implicitly, so the history row is written only after every operation
@@ -1076,7 +1175,7 @@ All migration-runner operations are available programmatically:
 
    runner = Runner(db, directory='migrations')
    runner.create('add karma')  # Write a skeleton file.
-   runner.status()             # [Migration(idx, name, path, applied), ...]
+   runner.status()             # [Migration(idx, name, path, applied, seq, late), ...]
    runner.up()                 # Apply everything pending, in order.
    runner.up('0004_x')         # Apply pending up through 0004_x.
    runner.down()               # Revert the most recent applied migration.
@@ -1097,7 +1196,7 @@ Generate a migration from a diff:
    if diff:
        runner.create('add karma', body=template(diff))
 
-.. class:: Runner(database, directory='migrations', table_name='schema_migration', schema=None)
+.. class:: Runner(database, directory='migrations', table_name='schema_migration', schema=None, out_of_order='apply')
 
    :param str schema: schema containing the tables to be migrated, passed to
        the :class:`~playhouse.migrate.SchemaMigrator`. The history table
@@ -1109,28 +1208,59 @@ Generate a migration from a diff:
        the runner will find no history there and consider every migration
        pending. Backfill with ``fake`` first.
 
-   .. method:: up(target=None, fake=False)
+   :param str out_of_order: strategy for pending scripts whose numeric
+       prefix is older than already-recorded history (merged-branch
+       backfills). ``'apply'`` (default) runs the plan and records the true
+       application order; ``'reject'`` raises
+       :class:`~playhouse.migrations.OutOfOrderMigrationError` before any
+       change. Aliases (``strict``/``allow``/...) and the boolean keyword
+       ``allow_out_of_order`` are also accepted.
+
+   .. method:: up(target=None, fake=False, out_of_order=None)
 
       Apply all pending migrations in order, stopping after ``target`` if
-      given. Returns the applied names.
+      given. Returns the applied names. ``out_of_order`` overrides the
+      runner's strategy for this call. Out-of-order scripts are detected
+      from the plan and either rejected up front or applied; each
+      successful script records its history row in execution order.
 
    .. method:: down(target=None)
 
-      Revert the most recent applied migration, or, given a target, every
-      applied migration back through the target (newest first). Returns
-      the reverted names.
+      Revert the most recently *applied* migration (history insertion
+      order), or, given a target, every applied migration from the newest
+      recorded row back through the target inclusive. Reversal therefore
+      follows the true application order even when numeric file order
+      differs. The full plan is validated before any revert. Returns the
+      reverted names in revert order.
 
    .. method:: status()
 
-      Return ``Migration`` namedtuples ``(idx, name, path, applied)``
-      merging migration files with history rows, in numeric order.
-      ``applied`` is None when pending, ``path`` is None when the file
-      is missing.
+      Return ``Migration`` namedtuples
+      ``(idx, name, path, applied, seq, late)`` merging migration files
+      with history rows, in numeric order. ``applied`` is None when
+      pending, ``path`` is None when the file is missing, ``seq`` is the
+      1-based true application sequence of recorded rows (None for
+      pending), and ``late`` (also exposed as ``m.out_of_order``) marks a
+      pending old-numbered backfill. Use :meth:`late_migrations` and
+      :meth:`plan` for the classified plan.
 
-   .. method:: fake(target=None)
+   .. method:: fake(target=None, out_of_order=None)
 
       Record pending migrations as applied without running them, stopping
-      after ``target`` if given. Returns the recorded names.
+      after ``target`` if given. Returns the recorded names. Registration
+      uses the same ordered plan and strategy gate as :meth:`up`, so the
+      recorded order matches what :meth:`down` reverses.
+
+   .. method:: plan(target=None)
+
+      Return the ``Migration`` rows that :meth:`up` would apply, in
+      execution order, with ``late``/``seq`` annotations.
+
+   .. method:: applied_order()
+
+      Return recorded migration names in true application order (history
+      insertion order).
+
 
    .. method:: create(name='', body=None)
 
