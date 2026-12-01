@@ -17,6 +17,16 @@ https://github.com/coleifer/peewee/releases
   Fixes partial indexes on a boolean under psycopg3.
 * `SchemaMigrator.add_column_default()` inlines its value under psycopg3,
   which cannot bind parameters in DDL.
+* `PooledDatabase.close_stale()` now performs reliable forced reclamation with
+  a revocation tombstone: the capacity slot is freed and waiters are woken
+  immediately, while the owning thread resolves the revocation on its next
+  access. A lease reclaimed with no active transaction is transparently
+  replaced by a fresh connection; a lease reclaimed mid-transaction raises
+  `ConnectionReclaimed` (an `OperationalError` subclass) instead of silently
+  switching the transaction to another connection. Thread-affine and
+  cross-thread-closable drivers share the same contract (the former is closed
+  by its owning thread during resolution). Added `force_close_stale()`,
+  `force_reclaim()`, `reclaim_stale()` and `reclaim_connection()` entry points.
 
 [View commits](https://github.com/coleifer/peewee/compare/4.5.3...master)
 

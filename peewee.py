@@ -88,6 +88,7 @@ __all__ = [
     'chunked',
     'Column',
     'CompositeKey',
+    'ConnectionReclaimed',
     'Context',
     'Database',
     'DatabaseError',
@@ -3585,6 +3586,12 @@ class InternalError(DatabaseError): pass
 class NotSupportedError(DatabaseError): pass
 class OperationalError(DatabaseError): pass
 class ProgrammingError(DatabaseError): pass
+class ConnectionReclaimed(OperationalError):
+    # Raised by a connection pool when the connection backing a thread's
+    # active lease was forcibly reclaimed while a transaction was open.
+    # The in-progress transaction cannot be moved to a replacement
+    # connection, so the caller must retry the unit of work.
+    pass
 
 
 class ExceptionWrapper(object):
@@ -3614,6 +3621,7 @@ EXCEPTIONS = {
     'InternalError': InternalError,
     'NotSupportedError': NotSupportedError,
     'OperationalError': OperationalError,
+    'ConnectionReclaimed': ConnectionReclaimed,
     'PostgresConnectionError': OperationalError,
     'ProgrammingError': ProgrammingError,
     'QueryCanceledError': OperationalError,

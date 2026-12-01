@@ -210,10 +210,61 @@ returned to the pool.
    .. method:: close_stale(age=600)
 
       :param int age: Age at which a connection should be considered stale.
-      :returns: Number of connections closed.
+      :returns: Number of leases reclaimed.
 
-      Close in-use connections that have exceeded ``age`` seconds.
+      Forcibly reclaim connections that have been checked out for longer than
+      ``age`` seconds, including connections still held by worker threads.
       Use with caution.
+
+      Reclaiming a lease is a coordinated lifecycle transition rather than
+      merely closing the driver connection and dropping the pool's bookkeeping:
+      the capacity slot is freed immediately and threads waiting for a
+      connection are woken, so ``max_connections`` accounting and the
+      ``timeout`` wait convention stay consistent. A tombstone records the
+      reclaimed lease, and the owning thread resolves it the next time it
+      accesses the connection (via ``connection()`` or any query):
+
+      * If no transaction is active (neither on the peewee transaction stack
+        nor at the driver level), the stale connection is closed in the
+        owning thread when necessary and a replacement connection is checked
+        out transparently -- the worker continues without intervention.
+      * If a transaction is active, :class:`~playhouse.pool.ConnectionReclaimed`
+        (an :class:`~peewee.OperationalError` subclass) is raised in the
+        owning thread. The open transaction lived on the reclaimed
+        connection and cannot be moved to a different connection, so the
+        unit of work must be retried after the thread closes the connection.
+        Peewee never silently swaps a connection underneath an open
+        transaction.
+
+      Drivers that permit closing a connection from another thread (for
+      example psycopg2/psycopg3, PyMySQL, or SQLite opened with
+      ``check_same_thread=False``) are closed by the reclaiming thread when
+      possible. Thread-affine drivers (for example the standard-library
+      SQLite driver with its default ``check_same_thread=True``) reject the
+      cross-thread close; the tombstone is still recorded and the owning
+      thread closes the connection itself while resolving the revocation.
+      Both kinds of driver present the same contract to the application.
+
+   .. method:: force_close_stale(age=600)
+
+      Explicit alias for :meth:`close_stale` with the same reliable
+      forced-reclamation lifecycle. ``reclaim_stale(age=600)`` and
+      ``force_reclaim(age=600)`` are additional aliases.
+
+   .. method:: reclaim_connection(conn=None, key=None, reason='forced')
+
+      Force-reclaim a single checked-out connection, identified either by the
+      connection object or by its pool key (``db.conn_key(conn)``). Returns
+      ``True`` if the lease was reclaimed, ``False`` if it was not currently
+      checked out.
+
+   .. exception:: ConnectionReclaimed
+
+      Raised in a thread whose leased connection was forcibly reclaimed while
+      a transaction was still active. The transaction is lost and cannot be
+      resumed on another connection; close the connection and retry. Aliased
+      as ``ConnectionRevoked``, ``StaleConnectionError`` and
+      ``PoolConnectionReclaimed`` in :mod:`playhouse.pool`.
 
    .. method:: close_all()
 
