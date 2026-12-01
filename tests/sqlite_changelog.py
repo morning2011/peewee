@@ -35,6 +35,15 @@ class CT2(TestModel):
     data = JSONField()  # Diff of json?
 
 
+class CT3(TestModel):
+    data = BlobField()
+    note = TextField(null=True)
+
+
+class CT4(TestModel):
+    content = TextField()
+
+
 changelog = ChangeLog(database)
 CL = changelog.model
 
@@ -180,3 +189,58 @@ class TestChangeLog(ModelTestCase):
         ca.delete_instance()
         self.assertChanges([
             ('DELETE', 'ct2', {'data': [{'k1': 'v1-x'}, None]})])
+
+    @requires_models(CT3)
+    def test_changelog_blobfield(self):
+        changelog.install(CT3)
+
+        # Binary data cannot be stored in JSON directly, so it is recorded as
+        # hex text, which can be losslessly decoded back to the original.
+        c1 = CT3.create(data=b'\x00\x01\x02\xff', note='n1')
+        self.assertChanges([
+            ('INSERT', 'ct3', {'data': [None, '000102FF'],
+                               'note': [None, 'n1']})])
+
+        c1.data = b'\xde\xad\xbe\xef'
+        c1.save()
+        self.assertChanges([
+            ('UPDATE', 'ct3', {'data': ['000102FF', 'DEADBEEF']})])
+
+        c1.delete_instance()
+        self.assertChanges([
+            ('DELETE', 'ct3', {'data': ['DEADBEEF', None],
+                               'note': ['n1', None]})])
+
+        # The hex encoding is lossless.
+        rows = CL.select().order_by(CL.id)
+        self.assertEqual(bytes.fromhex(rows[0].changes['data'][1]),
+                         b'\x00\x01\x02\xff')
+        self.assertEqual(bytes.fromhex(rows[1].changes['data'][1]),
+                         b'\xde\xad\xbe\xef')
+        self.assertEqual(bytes.fromhex(rows[2].changes['data'][0]),
+                         b'\xde\xad\xbe\xef')
+
+    @requires_models(CT4)
+    def test_changelog_text_types_preserved(self):
+        changelog.install(CT4)
+
+        # Text values that happen to look like JSON must be recorded as-is,
+        # preserving their type and content.
+        values = ('123', '1.5', 'true', 'null', '[1, 2]', '{"k1": "v1"}',
+                  '"quoted"', 'plain')
+        for value in values:
+            CT4.create(content=value)
+
+        self.assertChanges([
+            ('INSERT', 'ct4', {'content': [None, value]})
+            for value in values])
+
+        c1 = CT4.get(CT4.content == '123')
+        c1.content = '[1, 2]'
+        c1.save()
+        self.assertChanges([
+            ('UPDATE', 'ct4', {'content': ['123', '[1, 2]']})])
+
+        c1.delete_instance()
+        self.assertChanges([
+            ('DELETE', 'ct4', {'content': ['[1, 2]', None]})])

@@ -1,5 +1,11 @@
 from peewee import *
+from peewee import JSONField as _CoreJSONField
 from playhouse.sqlite_ext import JSONField
+
+
+# JSON field classes whose values are stored as JSON text and should be
+# re-embedded as structured JSON in the changelog.
+_json_field_types = (JSONField, _CoreJSONField)
 
 
 class BaseChangeLog(Model):
@@ -22,6 +28,13 @@ class ChangeLog(object):
     # primary_key: table primary key column name
     # column_array: output of build_column_array()
     # change_table: changelog table name
+    #
+    # Each tracked column is packed into a 3-element JSON array of
+    # (column-name, old-value, new-value) -- see _build_column_array(). Values
+    # are extracted with json_extract(), which preserves the SQL type of the
+    # original value (text stays text, numbers stay numbers, etc). The only
+    # exception is JSONField data, which is cast to JSON up-front so that it
+    # is re-embedded as structured JSON (rather than a JSON-encoded string).
     template = """CREATE TRIGGER IF NOT EXISTS %(table)s_changes_%(action)s
     AFTER %(action)s ON %(table)s
     BEGIN
@@ -33,15 +46,19 @@ class ChangeLog(object):
             SELECT json_group_object(
                 col,
                 json_array(
-                    case when json_valid("oldval") then json("oldval")
+                    case when "oldtype" IN ('object', 'array')
+                        then json("oldval")
                         else "oldval" end,
-                    case when json_valid("newval") then json("newval")
+                    case when "newtype" IN ('object', 'array')
+                        then json("newval")
                         else "newval" end)
                 ) AS "changes"
             FROM (
                 SELECT json_extract(value, '$[0]') as "col",
                        json_extract(value, '$[1]') as "oldval",
-                       json_extract(value, '$[2]') as "newval"
+                       json_extract(value, '$[2]') as "newval",
+                       json_type(value, '$[1]') as "oldtype",
+                       json_type(value, '$[2]') as "newtype"
                 FROM json_each(json_array(%(column_array)s))
                 WHERE "oldval" IS NOT "newval"
             )
@@ -71,11 +88,17 @@ class ChangeLog(object):
             new = 'NULL' if not use_new else 'NEW."%s"' % column
             old = 'NULL' if not use_old else 'OLD."%s"' % column
 
-            if isinstance(field, JSONField):
+            if isinstance(field, _json_field_types):
                 # Ensure that values are cast to JSON so that the serialization
                 # is preserved when calculating the old / new.
                 if use_old: old = 'json(%s)' % old
                 if use_new: new = 'json(%s)' % new
+            elif isinstance(field, BlobField):
+                # JSON cannot hold BLOB values, so encode binary data as hex
+                # text. This is lossless -- the original value can be
+                # recovered with unhex() / bytes.fromhex().
+                if use_old: old = 'hex(%s)' % old
+                if use_new: new = 'hex(%s)' % new
 
             col_array.append("json_array('%s', %s, %s)" % (column, old, new))
 
